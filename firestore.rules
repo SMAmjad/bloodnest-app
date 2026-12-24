@@ -1,0 +1,110 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isUser(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data;
+    }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function validRole(role) {
+      return role in ['patient', 'donor', 'hospital'];
+    }
+
+    // ---------------------------------------------------------------- users
+    // Private data: email, push tokens, settings. Owner only.
+    match /users/{uid} {
+      allow read, delete: if isUser(uid);
+      allow create, update: if isUser(uid)
+        && request.resource.data.keys().hasOnly(
+          ['email', 'fcmTokens', 'notificationsEnabled', 'createdAt', 'updatedAt']);
+
+      // Written by Cloud Functions; the owner may only mark them read.
+      match /notifications/{id} {
+        allow read, delete: if isUser(uid);
+        allow update: if isUser(uid) && onlyChanges(['read']);
+      }
+    }
+
+    // ------------------------------------------------------------- profiles
+    // Public profile used for matching. Any signed-in user can read.
+    match /profiles/{uid} {
+      allow read: if signedIn();
+
+      allow create: if isUser(uid)
+        && validRole(request.resource.data.role)
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.phone is string
+        && request.resource.data.get('donationCount', 0) == 0;
+
+      // Role can never change after sign-up.
+      allow update: if isUser(uid)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 80;
+
+      allow delete: if isUser(uid);
+    }
+
+    // ------------------------------------------------------- blood requests
+    match /blood_requests/{id} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.units is int
+        && request.resource.data.units >= 1
+        && request.resource.data.units <= 10
+        && request.resource.data.urgency in ['low', 'medium', 'high']
+        && request.resource.data.responderIds.size() == 0
+        && request.resource.data.message.size() <= 300;
+
+      // The patient can cancel or complete their own request.
+      allow update: if isUser(resource.data.patientId)
+        && onlyChanges(['status', 'fulfilledBy', 'updatedAt'])
+        && resource.data.status in ['pending', 'matched']
+        && request.resource.data.status in ['pending', 'matched', 'completed', 'cancelled']
+        && (!('fulfilledBy' in request.resource.data)
+            || request.resource.data.fulfilledBy in resource.data.responderIds);
+
+      // A donor or hospital can add themselves as a responder.
+      allow update: if signedIn()
+        && request.auth.uid != resource.data.patientId
+        && myProfile().role in ['donor', 'hospital']
+        && resource.data.status in ['pending', 'matched']
+        && onlyChanges(['responderIds', 'status', 'updatedAt'])
+        && request.resource.data.status == 'matched'
+        && !(request.auth.uid in resource.data.responderIds)
+        && request.resource.data.responderIds
+             == resource.data.responderIds.concat([request.auth.uid]);
+
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------ donations
+    match /donations/{id} {
+      allow read: if signedIn() && resource.data.donorId == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.donorId == request.auth.uid
+        && request.resource.data.date is timestamp
+        && request.resource.data.date <= request.time;
+      allow delete: if signedIn() && resource.data.donorId == request.auth.uid;
+      allow update: if false;
+    }
+  }
+}

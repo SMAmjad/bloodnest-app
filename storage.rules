@@ -1,0 +1,22 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Profile pictures: anyone signed in can view; only the owner can
+    // upload (JPEG/PNG/WebP, max 5 MB) or delete their own.
+    match /profile_photos/{file} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        && file == request.auth.uid + '.jpg'
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow delete: if request.auth != null
+        && file == request.auth.uid + '.jpg';
+    }
+
+    // Everything else is closed.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
